@@ -179,6 +179,10 @@ impl Consumer {
         }
     }
 
+    pub(crate) fn same_consumer(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub(crate) fn external(&self, channel_id: ChannelId) -> Self {
         let mut consumer = self.clone();
         consumer.consumer_canceler = Some(Arc::new(ConsumerCanceler::new(

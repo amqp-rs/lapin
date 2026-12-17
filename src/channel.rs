@@ -422,8 +422,8 @@ impl Channel {
     }
 
     #[cfg(test)]
-    pub(crate) fn register_consumer(&self, tag: ShortString, consumer: Consumer) {
-        self.consumers.register(tag, consumer);
+    pub(crate) fn register_consumer(&self, consumer: Consumer) {
+        self.consumers.register(&consumer).unwrap();
     }
 
     pub(crate) fn finalize_connection(&self) {
@@ -1315,16 +1315,67 @@ impl Channel {
         }
     }
 
+    fn consume_nowait(
+        &self,
+        method: AMQPClass,
+        reply: Reply,
+        promise: Promise<Consumer>,
+    ) -> Result<Consumer> {
+        let Reply::BasicConsumeOk(resolver, closer, tag, queue, options, arguments, original) =
+            reply
+        else {
+            unreachable!("basic.consume always expects basic.consume-ok");
+        };
+        let consumer = original.unwrap_or_else(|| {
+            Consumer::new(
+                tag,
+                self.internal_rpc.clone(),
+                closer,
+                queue,
+                options,
+                arguments,
+            )
+        });
+
+        // Reserve the tag and queue the frame together. A duplicate must never reach
+        // the broker, and a rejected frame must not leave a consumer registered.
+        self.consumers.register_with(&consumer, || {
+            self.frames.push(
+                self.id,
+                AMQPFrame::Method(self.id, method),
+                Box::new(resolver),
+                None,
+                None,
+            );
+            promise.try_wait().transpose()?;
+            Ok(())
+        })?;
+        self.wake();
+        Ok(consumer)
+    }
+
     fn on_basic_consume_ok_received(
         &self,
         method: protocol::basic::ConsumeOk,
         resolver: PromiseResolver<Consumer>,
         channel_closer: Option<Arc<ChannelCloser>>,
+        requested_tag: ShortString,
         queue: ShortString,
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
     ) -> Result<()> {
+        let reject = |reason: &str| {
+            self.handle_invalid_contents(
+                format!("{reason} in basic.consume-ok on channel {}", self.id),
+                method.get_amqp_class_id(),
+                method.get_amqp_method_id(),
+            )
+            .inspect_err(|error| resolver.reject(error.clone()))
+        };
+        if !requested_tag.as_str().is_empty() && requested_tag != method.consumer_tag {
+            return reject("unexpected consumer tag");
+        }
         let consumer = original.unwrap_or_else(|| {
             Consumer::new(
                 method.consumer_tag.clone(),
@@ -1335,8 +1386,9 @@ impl Channel {
                 arguments,
             )
         });
-        self.consumers
-            .register(method.consumer_tag, consumer.clone());
+        if self.consumers.register(&consumer).is_err() {
+            return reject("duplicate consumer tag");
+        }
         resolver.resolve(consumer);
         Ok(())
     }

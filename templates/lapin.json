@@ -515,6 +515,11 @@
             "type": "Option<Arc<ChannelCloser>>"
           },
           {
+            "name": "requested_tag",
+            "provider": "consumer_tag.clone()",
+            "type": "ShortString"
+          },
+          {
             "name": "queue",
             "type": "ShortString",
             "clone": true
@@ -535,9 +540,7 @@
         "confirmation": {
           "type": "Consumer"
         },
-        "nowait_hook": {
-          "fields": ["consumer_tag"]
-        }
+        "resolver_hook": "if nowait { return self.consume_nowait(method, reply, promise); }"
       }
     },
     "get": {

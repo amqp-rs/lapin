@@ -1,5 +1,5 @@
 use crate::{
-    BasicProperties, Error,
+    BasicProperties, Error, ErrorKind, Result,
     consumer::Consumer,
     message::Delivery,
     shared::SharedRwLock,
@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     borrow::Borrow,
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt,
     hash::Hash,
     sync::{RwLockReadGuard, RwLockWriteGuard},
@@ -19,8 +19,27 @@ type Inner = HashMap<ShortString, Consumer>;
 pub(crate) struct Consumers(SharedRwLock<Inner>);
 
 impl Consumers {
-    pub(crate) fn register(&self, tag: ShortString, consumer: Consumer) {
-        self.write().insert(tag, consumer);
+    pub(crate) fn register(&self, consumer: &Consumer) -> Result<()> {
+        self.register_with(consumer, || Ok(()))
+    }
+
+    pub(crate) fn register_with(
+        &self,
+        consumer: &Consumer,
+        enqueue: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self.write().entry(consumer.tag()) {
+            Entry::Vacant(entry) => {
+                enqueue()?;
+                entry.insert(consumer.clone());
+                Ok(())
+            }
+            // Recovery can replay the same consumer on a reopened channel.
+            Entry::Occupied(entry) if entry.get().same_consumer(consumer) => enqueue(),
+            Entry::Occupied(entry) => {
+                Err(ErrorKind::DuplicateConsumerTag(entry.key().clone()).into())
+            }
+        }
     }
 
     pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)

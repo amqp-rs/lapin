@@ -4,6 +4,7 @@ use crate::{
 use amq_protocol::{
     frame::{GenError, ParserError, ProtocolVersion},
     protocol::AMQPErrorKind,
+    types::ShortString,
 };
 use async_rs::{Runtime, traits::*};
 use std::{
@@ -34,6 +35,8 @@ pub enum ErrorKind {
     /// The server only supports an AMQP version that this client does not speak.
     InvalidProtocolVersion(ProtocolVersion),
 
+    /// A consumer with this tag is already registered on the channel.
+    DuplicateConsumerTag(ShortString),
     /// An operation was attempted on a channel number that does not exist.
     InvalidChannel(ChannelId),
     /// An operation was attempted while the channel was in an incompatible state.
@@ -149,6 +152,7 @@ impl Error {
             ErrorKind::ChannelsLimitReached => false,
             ErrorKind::InvalidProtocolVersion(_) => false,
 
+            ErrorKind::DuplicateConsumerTag(_) => false,
             ErrorKind::InvalidChannel(_) => true,
             ErrorKind::InvalidChannelState(..) => true,
             ErrorKind::InvalidConnectionState(_) => true,
@@ -185,6 +189,7 @@ impl fmt::Display for Error {
                 write!(f, "the server only supports AMQP {version}")
             }
 
+            ErrorKind::DuplicateConsumerTag(tag) => write!(f, "duplicate consumer tag: {tag}"),
             ErrorKind::InvalidChannel(channel) => write!(f, "invalid channel: {channel}"),
             ErrorKind::InvalidChannelState(state, context) => {
                 write!(f, "invalid channel state: {state:?} ({context})")
@@ -247,6 +252,7 @@ impl PartialEq for Error {
                 left_inner == right_version
             }
 
+            (DuplicateConsumerTag(left), DuplicateConsumerTag(right)) => left == right,
             (InvalidChannel(left_inner), InvalidChannel(right_inner)) => left_inner == right_inner,
             (
                 InvalidChannelState(left_inner, left_context),
