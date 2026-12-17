@@ -696,6 +696,65 @@ fn properties(retries: usize) -> ConnectionProperties {
     })
 }
 
+async fn rejected_start(major: u8, minor: u8, mechanisms: &'static str) -> lapin::Error {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        read_header(&mut stream);
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::Start(connection::Start {
+                version_major: major,
+                version_minor: minor,
+                mechanisms: mechanisms.into(),
+                locales: "en_US".into(),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            stream.read(&mut [0]).unwrap(),
+            0,
+            "expected EOF before StartOk"
+        );
+    });
+
+    let error = tokio::time::timeout(
+        TIMEOUT,
+        Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current()),
+    )
+    .await
+    .expect("invalid Start left connect pending")
+    .unwrap_err();
+    server.join().unwrap();
+    error
+}
+
+#[tokio::test]
+async fn start_rejects_unoffered_mechanism() {
+    let error = rejected_start(0, 9, "EXTERNAL").await;
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::UnsupportedMechanism(m) if m.as_str() == "PLAIN"
+    ));
+}
+
+#[tokio::test]
+async fn start_rejects_unsupported_version() {
+    for (major, minor) in [(0, 1), (1, 9)] {
+        let error = rejected_start(major, minor, "PLAIN").await;
+        assert_eq!(
+            error.to_string(),
+            format!("unsupported AMQP version {major}.{minor} in Connection.Start")
+        );
+        assert_eq!(
+            error,
+            ErrorKind::UnsupportedStartVersion(major, minor).into()
+        );
+        assert!(!error.can_be_recovered());
+    }
+}
+
 struct FailingAuth {
     fail_starter: bool,
 }

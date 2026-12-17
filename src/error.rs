@@ -4,6 +4,7 @@ use crate::{
 use amq_protocol::{
     frame::{GenError, ParserError, ProtocolVersion},
     protocol::AMQPErrorKind,
+    types::ShortString,
 };
 use async_rs::{Runtime, traits::*};
 use std::{
@@ -33,6 +34,8 @@ pub enum ErrorKind {
     ChannelsLimitReached,
     /// The server only supports an AMQP version that this client does not speak.
     InvalidProtocolVersion(ProtocolVersion),
+    /// Connection.Start specifies an unsupported AMQP major and minor version.
+    UnsupportedStartVersion(u8, u8),
 
     /// An operation was attempted on a channel number that does not exist.
     InvalidChannel(ChannelId),
@@ -51,6 +54,8 @@ pub enum ErrorKind {
     ProtocolError(AMQPError),
     /// An AMQP frame could not be serialised.
     SerialisationError(Arc<GenError>),
+    /// The broker did not offer the configured SASL mechanism.
+    UnsupportedMechanism(ShortString),
     /// The authentication provider returned an error.
     AuthProviderError(String),
     /// A [`crate::PublisherConfirm`] future was polled after it had already resolved.
@@ -147,7 +152,7 @@ impl Error {
     pub fn can_be_recovered(&self) -> bool {
         match self.kind() {
             ErrorKind::ChannelsLimitReached => false,
-            ErrorKind::InvalidProtocolVersion(_) => false,
+            ErrorKind::InvalidProtocolVersion(_) | ErrorKind::UnsupportedStartVersion(..) => false,
 
             ErrorKind::InvalidChannel(_) => true,
             ErrorKind::InvalidChannelState(..) => true,
@@ -158,7 +163,7 @@ impl Error {
             ErrorKind::ParsingError(_) => false,
             ErrorKind::ProtocolError(_) => true,
             ErrorKind::SerialisationError(_) => false,
-            ErrorKind::AuthProviderError(_) => false,
+            ErrorKind::UnsupportedMechanism(_) | ErrorKind::AuthProviderError(_) => false,
             ErrorKind::FutureCompleted => false,
             ErrorKind::NoDefaultRuntime => false,
 
@@ -184,7 +189,12 @@ impl fmt::Display for Error {
             ErrorKind::InvalidProtocolVersion(version) => {
                 write!(f, "the server only supports AMQP {version}")
             }
-
+            ErrorKind::UnsupportedStartVersion(major, minor) => {
+                write!(
+                    f,
+                    "unsupported AMQP version {major}.{minor} in Connection.Start"
+                )
+            }
             ErrorKind::InvalidChannel(channel) => write!(f, "invalid channel: {channel}"),
             ErrorKind::InvalidChannelState(state, context) => {
                 write!(f, "invalid channel state: {state:?} ({context})")
@@ -198,6 +208,9 @@ impl fmt::Display for Error {
             ErrorKind::ParsingError(e) => write!(f, "failed to parse: {e}"),
             ErrorKind::ProtocolError(e) => write!(f, "protocol error: {e}"),
             ErrorKind::SerialisationError(e) => write!(f, "failed to serialise: {e}"),
+            ErrorKind::UnsupportedMechanism(mechanism) => {
+                write!(f, "the server did not offer SASL mechanism {mechanism}")
+            }
             ErrorKind::AuthProviderError(e) => write!(f, "failure during authentication: {e}"),
             ErrorKind::FutureCompleted => write!(f, "future polled after completion"),
             ErrorKind::NoDefaultRuntime => write!(f, "no default configured runtime"),
@@ -246,7 +259,10 @@ impl PartialEq for Error {
             (InvalidProtocolVersion(left_inner), InvalidProtocolVersion(right_version)) => {
                 left_inner == right_version
             }
-
+            (
+                UnsupportedStartVersion(major, minor),
+                UnsupportedStartVersion(other_major, other_minor),
+            ) => major == other_major && minor == other_minor,
             (InvalidChannel(left_inner), InvalidChannel(right_inner)) => left_inner == right_inner,
             (
                 InvalidChannelState(left_inner, left_context),
@@ -265,6 +281,7 @@ impl PartialEq for Error {
             (SerialisationError(left_inner), SerialisationError(right_inner)) => {
                 Arc::ptr_eq(left_inner, right_inner)
             }
+            (UnsupportedMechanism(left), UnsupportedMechanism(right)) => left == right,
             (AuthProviderError(left_inner), AuthProviderError(right_inner)) => {
                 left_inner == right_inner
             }
