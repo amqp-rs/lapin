@@ -803,6 +803,172 @@ mod tests {
     }
 
     #[test]
+    fn consume_ok_rejects_conflicting_tags() {
+        use std::{future::Future, task::Context};
+
+        for (requested, returned) in [("b", "a"), ("b", "c"), ("", "a")] {
+            let (conn, channels, _) = create_connection();
+            conn.configuration.negotiated_config.set_channel_max(1);
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let consume = |queue: &str, tag: &str| {
+                Box::pin(channel.basic_consume(
+                    queue.into(),
+                    tag.into(),
+                    BasicConsumeOptions::default(),
+                    FieldTable::default(),
+                ))
+            };
+            let reply = |tag: &str| {
+                channels.receive_method(
+                    channel.id(),
+                    AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                        consumer_tag: tag.into(),
+                    })),
+                )
+            };
+
+            let mut first = consume("first", "");
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            reply("a").unwrap();
+            let Poll::Ready(Ok(consumer)) = first.as_mut().poll(&mut cx) else {
+                panic!("expected a server-generated tag");
+            };
+            assert_eq!(consumer.tag().as_str(), "a");
+
+            let mut second = consume("second", requested);
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            let error = reply(returned).unwrap_err();
+            assert!(error.is_amqp_hard_error());
+            assert!(matches!(
+                second.as_mut().poll(&mut cx),
+                Poll::Ready(Err(e)) if e == error
+            ));
+            let consumers = channel.topology().consumers;
+            assert_eq!(consumers.len(), 1);
+            assert_eq!(consumers[0].queue().as_str(), "first");
+        }
+    }
+
+    #[test]
+    fn consume_ok_nowait_leaves_an_earlier_request_pending() {
+        use std::{future::Future, task::Context};
+
+        let (conn, channels, _) = create_connection();
+        conn.configuration.negotiated_config.set_channel_max(1);
+        let channel = channels.create(conn.closer.clone()).unwrap();
+        channel.set_state(ChannelState::Connected);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let consume = |tag: &str, nowait| {
+            Box::pin(channel.basic_consume(
+                "queue".into(),
+                tag.into(),
+                BasicConsumeOptions {
+                    nowait,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            ))
+        };
+        let mut first = consume("a", false);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let mut second = consume("b", true);
+        let Poll::Ready(Ok(b)) = second.as_mut().poll(&mut cx) else {
+            panic!("nowait consumer did not get its own reply");
+        };
+        assert_eq!(b.tag().as_str(), "b");
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        channels
+            .receive_method(
+                channel.id(),
+                AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                    consumer_tag: "a".into(),
+                })),
+            )
+            .unwrap();
+        assert!(
+            matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(a)) if a.tag().as_str() == "a")
+        );
+    }
+
+    #[test]
+    fn consume_ok_concurrent_nowait_calls_share_no_reply() {
+        use std::{future::Future, sync::Barrier, task::Context, thread};
+
+        let (conn, channels, _, frames) = create_connection_with_frames();
+        conn.configuration.negotiated_config.set_channel_max(1);
+        let channel = channels.create(conn.closer.clone()).unwrap();
+        channel.set_state(ChannelState::Connected);
+        let start = Barrier::new(2);
+        let consume = |queue: &str| {
+            let mut request = std::pin::pin!(channel.basic_consume(
+                queue.into(),
+                "shared".into(),
+                BasicConsumeOptions {
+                    nowait: true,
+                    ..Default::default()
+                },
+                FieldTable::default(),
+            ));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            start.wait();
+            let Poll::Ready(result) = request.as_mut().poll(&mut cx) else {
+                panic!("nowait waited for a reply");
+            };
+            if let Ok(consumer) = &result {
+                assert_eq!(consumer.queue().as_str(), queue);
+            }
+            result
+        };
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(|| consume("first"));
+            let second = consume("second");
+            (first.join().unwrap(), second)
+        });
+        let (consumer, error) = match (first, second) {
+            (Ok(consumer), Err(error)) | (Err(error), Ok(consumer)) => (consumer, error),
+            results => panic!("expected one local refusal, got {results:?}"),
+        };
+        assert!(!error.is_amqp_error());
+        assert_eq!(error.to_string(), "duplicate consumer tag: shared");
+        assert!(!error.can_be_recovered());
+        assert_eq!(channel.topology().consumers[0].queue(), consumer.queue());
+        assert!(matches!(
+            &*frames.pop().unwrap(),
+            AMQPFrame::Method(_, AMQPClass::Basic(basic::AMQPMethod::Consume(m)))
+                if m.queue == consumer.queue()
+        ));
+        assert!(!frames.has_pending());
+        assert!(frames.take_expected_replies(channel.id()).is_none());
+        assert!(channel.status().connected());
+    }
+
+    #[test]
+    fn consume_ok_nowait_does_not_register_a_rejected_frame() {
+        use std::{future::Future, task::Context};
+
+        let (conn, channels, _, frames) = create_connection_with_frames();
+        conn.configuration.negotiated_config.set_channel_max(1);
+        let channel = channels.create(conn.closer.clone()).unwrap();
+        channel.set_state(ChannelState::Connected);
+        let error = Error::from(ErrorKind::MissingHeartbeatError);
+        frames.poison_channel(channel.id(), error.clone());
+        let mut request = std::pin::pin!(channel.basic_consume(
+            "queue".into(),
+            "tag".into(),
+            BasicConsumeOptions {
+                nowait: true,
+                ..Default::default()
+            },
+            FieldTable::default(),
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(request.as_mut().poll(&mut cx), Poll::Ready(Err(e)) if e == error));
+        assert!(channel.topology().consumers.is_empty());
+    }
+
+    #[test]
     fn basic_consume_small_payload() {
         let _ = tracing_subscriber::fmt::try_init();
 
@@ -824,7 +990,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer);
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
@@ -890,7 +1056,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer);
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
