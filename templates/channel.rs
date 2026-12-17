@@ -46,6 +46,14 @@ pub(crate) enum Reply {
 
 impl Channel {
   pub(crate) fn receive_method(&self, method: AMQPClass) -> Result<()> {
+    if self.status.has_pending_content() {
+      return self.handle_invalid_contents(
+        format!("method received before content was complete on channel {}", self.id),
+        method.get_amqp_class_id(),
+        method.get_amqp_method_id(),
+      );
+    }
+
     match method {
       {{#each protocol.classes as |class| ~}}
       {{#each class.methods as |method| ~}}

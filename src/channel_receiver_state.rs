@@ -13,6 +13,10 @@ impl ChannelReceiverStates {
         self.0.front().unwrap().clone()
     }
 
+    pub(crate) fn has_pending_content(&self) -> bool {
+        !self.0.is_empty()
+    }
+
     pub(crate) fn reset(&mut self) {
         self.0.clear()
     }
