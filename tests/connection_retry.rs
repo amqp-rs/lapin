@@ -2,18 +2,23 @@
 
 use amq_protocol::{
     frame::{AMQPFrame, gen_frame, parse_frame},
-    protocol::{AMQPClass, connection},
+    protocol::{AMQPClass, basic, channel, connection},
 };
 use async_rs::Runtime;
 use lapin::{
-    Connection, ConnectionProperties, ErrorKind,
+    BasicProperties, Connection, ConnectionProperties, ErrorKind, PublisherConfirm,
     auth::AuthProvider,
+    options::BasicPublishOptions,
     types::{LongString, ShortString},
 };
 use std::{
     future::Future,
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -93,6 +98,13 @@ fn read_method(stream: &mut TcpStream) -> connection::AMQPMethod {
 }
 
 fn read_method_up_to(stream: &mut TcpStream, max_size: usize) -> connection::AMQPMethod {
+    match read_frame(stream, max_size) {
+        AMQPFrame::Method(0, AMQPClass::Connection(method)) => method,
+        frame => panic!("unexpected frame: {frame:?}"),
+    }
+}
+
+fn read_frame(stream: &mut TcpStream, max_size: usize) -> AMQPFrame {
     let mut header = [0; 7];
     stream.read_exact(&mut header).unwrap();
     let size = u32::from_be_bytes(header[3..7].try_into().unwrap()) as usize;
@@ -100,10 +112,7 @@ fn read_method_up_to(stream: &mut TcpStream, max_size: usize) -> connection::AMQ
     let mut bytes = vec![0; 7 + size + 1];
     bytes[..7].copy_from_slice(&header);
     stream.read_exact(&mut bytes[7..]).unwrap();
-    match parse_frame(bytes.as_slice()).unwrap().1 {
-        AMQPFrame::Method(0, AMQPClass::Connection(method)) => method,
-        frame => panic!("unexpected frame: {frame:?}"),
-    }
+    parse_frame(bytes.as_slice()).unwrap().1
 }
 
 fn send_start(stream: &mut TcpStream) {
@@ -117,6 +126,176 @@ fn send_start(stream: &mut TcpStream) {
             ..Default::default()
         }),
     );
+}
+
+/// The broker side of a successful handshake.
+fn handshake(stream: &mut TcpStream, heartbeat: u16) {
+    read_header(stream);
+    send_start(stream);
+    assert!(matches!(
+        read_method(stream),
+        connection::AMQPMethod::StartOk(_)
+    ));
+    send_method(
+        stream,
+        connection::AMQPMethod::Tune(connection::Tune {
+            channel_max: 16,
+            frame_max: 128 * 1024,
+            heartbeat,
+        }),
+    );
+    assert!(matches!(
+        read_method(stream),
+        connection::AMQPMethod::TuneOk(_)
+    ));
+    assert!(matches!(
+        read_method(stream),
+        connection::AMQPMethod::Open(_)
+    ));
+    send_method(
+        stream,
+        connection::AMQPMethod::OpenOk(connection::OpenOk {}),
+    );
+}
+
+fn open_channel(stream: &mut TcpStream) {
+    assert!(matches!(
+        read_frame(stream, 4096),
+        AMQPFrame::Method(1, AMQPClass::Channel(channel::AMQPMethod::Open(_)))
+    ));
+    let frame = AMQPFrame::Method(
+        1,
+        AMQPClass::Channel(channel::AMQPMethod::OpenOk(channel::OpenOk {})),
+    );
+    let bytes = gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0;
+    stream.write_all(&bytes).unwrap();
+}
+
+/// The broker side of a reconnection that recovers channel 1 and receives a
+/// publish on it, until the client closes it.
+fn serve_recovered_connection(listener: &TcpListener) {
+    let mut stream = accept(listener);
+    handshake(&mut stream, 0);
+    open_channel(&mut stream);
+    assert!(matches!(
+        read_frame(&mut stream, 4096),
+        AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Publish(_)))
+    ));
+    assert!(matches!(
+        read_frame(&mut stream, 4096),
+        AMQPFrame::Header(1, ..)
+    ));
+    assert!(matches!(
+        read_frame(&mut stream, 128 * 1024),
+        AMQPFrame::Body(1, payload) if payload.len() == PAYLOAD
+    ));
+    assert!(matches!(
+        read_method(&mut stream),
+        connection::AMQPMethod::Close(_)
+    ));
+    send_method(
+        &mut stream,
+        connection::AMQPMethod::CloseOk(connection::CloseOk {}),
+    );
+}
+
+async fn connect_with_channel(uri: &str) -> (Connection, lapin::Channel) {
+    let connection = tokio::time::timeout(
+        TIMEOUT,
+        Connection::connect_with_runtime(
+            uri,
+            properties(16).enable_auto_recover(),
+            Runtime::tokio_current(),
+        ),
+    )
+    .await
+    .expect("connection stayed pending")
+    .unwrap();
+    let channel = tokio::time::timeout(TIMEOUT, connection.create_channel())
+        .await
+        .expect("channel creation stayed pending")
+        .unwrap();
+    (connection, channel)
+}
+
+/// The size of a published message, which fits in a single body frame: the
+/// frame that settles a publish once written is then the one buffered.
+const PAYLOAD: usize = 64 * 1024;
+
+fn publish(channel: &lapin::Channel) -> impl Future<Output = lapin::Result<PublisherConfirm>> {
+    let channel = channel.clone();
+    async move {
+        let payload = vec![0; PAYLOAD];
+        channel
+            .basic_publish(
+                "".into(),
+                "queue".into(),
+                BasicPublishOptions::default(),
+                &payload,
+                BasicProperties::default(),
+            )
+            .await
+    }
+}
+
+/// Publishes until a publish fails, which it returns. Returns once no publish
+/// completed for a while: the broker does not read, so the client buffers
+/// what it cannot write.
+async fn publish_until_stalled(channel: &lapin::Channel) -> tokio::task::JoinHandle<lapin::Error> {
+    let published = Arc::new(AtomicUsize::new(0));
+    let publisher = tokio::spawn({
+        let channel = channel.clone();
+        let published = published.clone();
+        async move {
+            loop {
+                if let Err(error) = publish(&channel).await {
+                    return error;
+                }
+                published.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    tokio::time::timeout(TIMEOUT, async {
+        let mut last = published.load(Ordering::Relaxed);
+        let mut since = Instant::now();
+        while since.elapsed() < Duration::from_millis(500) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let current = published.load(Ordering::Relaxed);
+            if current != last {
+                last = current;
+                since = Instant::now();
+            }
+        }
+    })
+    .await
+    .expect("publishes never backed up");
+    publisher
+}
+
+/// Waits for recovery through the error of the failed publish, publishes
+/// again, then closes the connection.
+async fn recover_and_close(
+    connection: Connection,
+    channel: lapin::Channel,
+    error: lapin::Error,
+    server: thread::JoinHandle<()>,
+) {
+    tokio::time::timeout(TIMEOUT, channel.wait_for_recovery(error))
+        .await
+        .expect("connection did not recover")
+        .expect("the publish error does not wait for recovery");
+    assert!(channel.status().connected());
+    tokio::time::timeout(TIMEOUT, publish(&channel))
+        .await
+        .expect("publish after recovery stayed pending")
+        .expect("publish after recovery failed");
+    tokio::time::timeout(TIMEOUT, connection.close(200, "done".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -679,6 +858,62 @@ async fn dropping_connection_while_reconnecting_stops_retry() {
         status.closed(),
         "shutdown was overwritten by recovery failure"
     );
+}
+
+#[tokio::test]
+async fn io_error_with_buffered_frames_recovers() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (cut, wait_cut) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        open_channel(&mut stream);
+        // Stop reading so that the publishes back up in the client, then
+        // drop the socket with unread data.
+        wait_cut.recv_timeout(TIMEOUT).unwrap();
+        drop(stream);
+        serve_recovered_connection(&listener);
+    });
+
+    let (connection, channel) = connect_with_channel(&uri).await;
+    let publisher = publish_until_stalled(&channel).await;
+    cut.send(()).unwrap();
+
+    let error = tokio::time::timeout(TIMEOUT, publisher)
+        .await
+        .expect("the stalled publish did not settle")
+        .unwrap();
+    assert!(error.is_io_error(), "unexpected publish error: {error}");
+    recover_and_close(connection, channel, error, server).await;
+}
+
+#[tokio::test]
+async fn missing_heartbeat_with_buffered_frames_recovers() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 1);
+        open_channel(&mut stream);
+        // Neither read nor write, and keep the socket open, as a peer that
+        // froze would: only the heartbeat timeout can start recovery.
+        serve_recovered_connection(&listener);
+        drop(stream);
+    });
+
+    let (connection, channel) = connect_with_channel(&uri).await;
+    let publisher = publish_until_stalled(&channel).await;
+
+    let error = tokio::time::timeout(TIMEOUT, publisher)
+        .await
+        .expect("the stalled publish did not settle")
+        .unwrap();
+    assert!(
+        matches!(error.kind(), ErrorKind::MissingHeartbeatError),
+        "unexpected publish error: {error}"
+    );
+    recover_and_close(connection, channel, error, server).await;
 }
 
 fn listener() -> TcpListener {
