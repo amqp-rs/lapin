@@ -20,7 +20,9 @@ For full API documentation see [docs.rs/lapin](https://docs.rs/lapin).
 
 When the URI does not set `frame_max`, Lapin negotiates at most a 16 MiB frame
 size. Set `frame_max` in the URI to request a larger limit. I/O buffers grow as
-needed up to the negotiated limit.
+needed up to the negotiated limit, except that the receive buffer accepts a
+content header of up to 16 MiB, since a content header cannot be split across
+frames and RabbitMQ relays it without checking it against `frame_max`.
 
 ## Quick start
 

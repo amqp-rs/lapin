@@ -99,7 +99,8 @@ impl Buffer {
         self.capacity
     }
 
-    pub(crate) fn frame_wire_len(&self) -> Option<u64> {
+    /// The type and wire length of the next frame, once its header arrived
+    pub(crate) fn frame_type_and_wire_len(&self) -> Option<(u8, u64)> {
         if self.available_data < FRAME_HEADER_LEN {
             return None;
         }
@@ -108,7 +109,7 @@ impl Buffer {
             return None;
         }
         let size = u32::from_be_bytes([byte(3), byte(4), byte(5), byte(6)]) as u64;
-        Some(size + FRAME_OVERHEAD as u64)
+        Some((byte(0), size + FRAME_OVERHEAD as u64))
     }
 
     pub(crate) fn available_space(&self) -> usize {
@@ -316,7 +317,7 @@ mod tests {
         for (index, byte) in [1, 0, 0, 0, 0, 1, 0].iter().enumerate() {
             buffer.memory[(7 + index) % 10] = *byte;
         }
-        assert_eq!(buffer.frame_wire_len(), Some(264));
+        assert_eq!(buffer.frame_type_and_wire_len(), Some((1, 264)));
     }
 
     #[test]
@@ -326,6 +327,9 @@ mod tests {
             .memory
             .copy_from_slice(&[1, 0, 0, 255, 255, 255, 255]);
         buffer.fill(7);
-        assert_eq!(buffer.frame_wire_len(), Some(u32::MAX as u64 + 8));
+        assert_eq!(
+            buffer.frame_type_and_wire_len(),
+            Some((1, u32::MAX as u64 + 8))
+        );
     }
 }
