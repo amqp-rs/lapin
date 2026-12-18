@@ -51,6 +51,7 @@ Lapin is an async AMQP 0.9.1 client. The core abstraction is a `Connection` (one
 - Owns the socket, read/write buffers, and the heartbeat timer.
 - Successfully processed OpenOk records the transport's completed handshake before checking the shared lifecycle again. An immediate public close keeps the IO loop alive while its close sender is still pending.
 - An EOF that does not fail the transport at once, during a handshake or a transport switch, stops reading: pending writes are waited for, EOF is not read again.
+- Once the connection is reconnecting, frames the transport buffered but did not write no longer keep the IO loop running: each fails with its channel's recovery cause, like the queued frames recovery drops, so `Channel::wait_for_recovery` works the same for both. Recovery records those causes before it marks the connection as reconnecting.
 - Implements automatic reconnection with exponential backoff (`backon` crate).
 - State machine: `Initial → Connected → Stop`.
 

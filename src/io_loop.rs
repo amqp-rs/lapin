@@ -11,7 +11,7 @@ use crate::{
     runtime,
     socket_state::SocketState,
     thread::JoinHandle,
-    types::FrameSize,
+    types::{ChannelId, FrameSize},
     uri::AMQPUri,
 };
 use amq_protocol::frame::{AMQPFrame, GenError, gen_frame, parse_frame};
@@ -62,7 +62,7 @@ pub(crate) struct IoLoop<
     status: Status,
     receive_buffer: Buffer,
     send_buffer: Buffer,
-    serialized_frames: VecDeque<(FrameSize, FrameSending)>,
+    serialized_frames: VecDeque<(ChannelId, FrameSize, FrameSending)>,
     half_closed: bool,
     first_connection: bool,
     handshake_done: bool,
@@ -227,7 +227,10 @@ impl<
                     || !self.internal_rpc.is_empty()
                     || self.frames.has_pending()
                     || !connection_killswitch.killed()
-                    || !self.serialized_frames.is_empty()
+                    // Once recovery started, whatever started it, this
+                    // transport will not write what it buffered: do not
+                    // wait for it.
+                    || (!self.serialized_frames.is_empty() && !self.reconnecting())
             }
         }
     }
@@ -320,9 +323,19 @@ impl<
                             break (stream, Err(error));
                         }
                     }
-                    self.clear_serialized_frames(self.frames.poison().or_else(|| res.clone().err()).unwrap_or(
-                        ErrorKind::InvalidConnectionState(ConnectionState::Closed).into(),
-                    ));
+                    let error = self.frames.poison().or_else(|| res.clone().err()).unwrap_or_else(|| {
+                        ErrorKind::InvalidConnectionState(ConnectionState::Closed).into()
+                    });
+                    if reconnect {
+                        // Fail them like the frames recovery dropped from the
+                        // queue, so that waiting for recovery works the same.
+                        let channels = self.channels.clone();
+                        self.reject_serialized_frames(|channel_id| {
+                            channels.recovery_cause(channel_id).unwrap_or_else(|| error.clone())
+                        });
+                    } else {
+                        self.clear_serialized_frames(error);
+                    }
 
                     if !connecting && !reconnect {
                         break (stream, res);
@@ -489,12 +502,16 @@ impl<
     }
 
     fn clear_serialized_frames(&mut self, error: Error) {
+        self.reject_serialized_frames(|_| error.clone());
+    }
+
+    fn reject_serialized_frames(&mut self, error: impl Fn(ChannelId) -> Error) {
         if !self.serialized_frames.is_empty() {
             trace!(
                 "We're quitting but had leftover frames, tag them as 'not sent' with current error"
             );
-            for (_, sending) in std::mem::take(&mut self.serialized_frames) {
-                sending.reject(error.clone());
+            for (channel_id, _, sending) in std::mem::take(&mut self.serialized_frames) {
+                sending.reject(error(channel_id));
             }
         }
     }
@@ -594,10 +611,15 @@ impl<
 
                 let mut written = sz as FrameSize;
                 while written > 0 {
-                    if let Some((to_write, sending)) = self.serialized_frames.pop_front() {
+                    if let Some((channel_id, to_write, sending)) =
+                        self.serialized_frames.pop_front()
+                    {
                         if written < to_write {
-                            self.serialized_frames
-                                .push_front((to_write - written, sending));
+                            self.serialized_frames.push_front((
+                                channel_id,
+                                to_write - written,
+                                sending,
+                            ));
                             trace!("{} to write to complete this frame", to_write - written);
                             written = 0;
                         } else {

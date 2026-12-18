@@ -254,8 +254,11 @@ impl FrameEntry {
         self.sending.reject(error)
     }
 
-    pub(crate) fn into_serialized_frame(self, sz: FrameSize) -> (FrameSize, FrameSending) {
-        (sz, self.sending)
+    pub(crate) fn into_serialized_frame(
+        self,
+        sz: FrameSize,
+    ) -> (ChannelId, FrameSize, FrameSending) {
+        (self.frame.channel_id(), sz, self.sending)
     }
 }
 
