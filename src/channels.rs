@@ -93,6 +93,13 @@ impl Channels {
             && self.configuration.recovery_config().can_recover(error)
     }
 
+    /// The error a recovering channel fails its pending operations with.
+    pub(crate) fn recovery_cause(&self, id: ChannelId) -> Option<Error> {
+        self.get(id)?
+            .status()
+            .update_recovery_context(|ctx| ctx.cause())
+    }
+
     pub(crate) fn get(&self, id: ChannelId) -> Option<Channel> {
         if id == 0 {
             Some(self.channel0())
@@ -244,14 +251,17 @@ impl Channels {
 
     pub(crate) fn init_connection_recovery(&self, error: Error) -> Error {
         trace!("init connection recovery");
-        self.connection_status.set_reconnecting();
         self.frames.clear_connection_steps(&error);
         let error = self
             .read()
             .channels
             .values()
             .fold(error, |error, channel| channel.init_recovery(error));
-        self.channel0.init_recovery(error)
+        let error = self.channel0.init_recovery(error);
+        // Last: once reconnecting, the IO loop fails the frames it buffered
+        // with the recovery causes recorded above.
+        self.connection_status.set_reconnecting();
+        error
     }
 
     pub(crate) async fn start_recovery(&self) -> Result<()> {
