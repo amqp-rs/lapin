@@ -623,12 +623,19 @@ impl Channel {
         frames: Vec<AMQPFrame>,
     ) -> Result<PublisherConfirm> {
         trace!(channel=%self.id, "send_frames");
+        let returnable = matches!(
+            frames.first(),
+            Some(AMQPFrame::Method(
+                _,
+                AMQPClass::Basic(protocol::basic::AMQPMethod::Publish(publish)),
+            )) if publish.mandatory || publish.immediate
+        );
         let (promise, resolver) = Promise::new(ctx);
         // The delivery tag must be assigned in the same order as the publish
         // frames enter the queue, including when channel clones publish at once.
         let publisher_confirms_result = {
             let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let result = self.before_basic_publish();
+            let result = self.before_basic_publish(returnable);
             self.frames.push_frames(self.id, frames, resolver);
             result
         };
@@ -732,9 +739,9 @@ impl Channel {
         }
     }
 
-    fn before_basic_publish(&self) -> Option<PublisherConfirm> {
+    fn before_basic_publish(&self, returnable: bool) -> Option<PublisherConfirm> {
         if self.status.confirm() {
-            Some(self.acknowledgements.register_pending())
+            Some(self.acknowledgements.register_pending(returnable))
         } else {
             None
         }
