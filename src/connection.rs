@@ -22,8 +22,17 @@ use amq_protocol::frame::{AMQPFrame, ProtocolVersion};
 use async_rs::{Runtime, traits::*};
 use async_trait::async_trait;
 use futures_core::Stream;
+use futures_io::{AsyncRead, AsyncWrite};
 use std::{fmt, future::Future, sync::Arc};
 use tracing::trace;
+
+#[cfg(unix)]
+use crate::{tcp::TLSConfig, uri::AMQPScheme};
+#[cfg(unix)]
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+};
 
 /// A TCP connection to the AMQP server.
 ///
@@ -179,6 +188,94 @@ impl Connection {
         uri.connect_with_config(options, config, runtime).await
     }
 
+    /// Connect to an AMQP server through the UNIX domain socket at `path`.
+    ///
+    /// The socket stands in for the TCP connection: the host and port of `uri`
+    /// are not dialed. Everything else in `uri` applies as with [`connect`]:
+    /// credentials, virtual host and query parameters such as `heartbeat` or
+    /// `connection_timeout`. With an `amqps` URI, TLS runs over the socket and
+    /// the URI's host is the server name the certificate is checked against.
+    /// Reconnections, including automatic recovery, go through the same socket
+    /// path: a relative `path` is made absolute once, against the current
+    /// directory at the time of this call.
+    ///
+    /// ```rust,no_run
+    /// use lapin::{Connection, ConnectionProperties, Result};
+    ///
+    /// # async fn example() -> Result<()> {
+    /// let conn = Connection::connect_unix(
+    ///     "/run/amqp-proxy.sock",
+    ///     "amqps://user:pass@rabbitmq.example.com/%2f",
+    ///     ConnectionProperties::default(),
+    /// )
+    /// .await?;
+    /// # drop(conn);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// [`connect`]: Self::connect
+    #[cfg(unix)]
+    pub async fn connect_unix(
+        path: impl AsRef<Path>,
+        uri: &str,
+        options: ConnectionProperties,
+    ) -> Result<Self> {
+        Self::connect_unix_with_config(
+            path,
+            uri,
+            options,
+            OwnedTLSConfig::default(),
+            runtime::default_runtime()?,
+        )
+        .await
+    }
+
+    /// Connect through a UNIX domain socket with an explicit runtime.
+    ///
+    /// See [`connect_unix`] for how `path` and `uri` are used.
+    ///
+    /// [`connect_unix`]: Self::connect_unix
+    #[cfg(unix)]
+    pub async fn connect_unix_with_runtime<RK: RuntimeKit + Send + Sync + Clone + 'static>(
+        path: impl AsRef<Path>,
+        uri: &str,
+        options: ConnectionProperties,
+        runtime: Runtime<RK>,
+    ) -> Result<Self> {
+        Self::connect_unix_with_config(path, uri, options, OwnedTLSConfig::default(), runtime).await
+    }
+
+    /// Connect through a UNIX domain socket with an explicit runtime and TLS
+    /// configuration.
+    ///
+    /// See [`connect_unix`] for how `path` and `uri` are used. `config` applies
+    /// to `amqps` URIs, as with [`connect_with_config`].
+    ///
+    /// [`connect_unix`]: Self::connect_unix
+    /// [`connect_with_config`]: Self::connect_with_config
+    #[cfg(unix)]
+    pub async fn connect_unix_with_config<RK: RuntimeKit + Send + Sync + Clone + 'static>(
+        path: impl AsRef<Path>,
+        uri: &str,
+        options: ConnectionProperties,
+        config: OwnedTLSConfig,
+        runtime: Runtime<RK>,
+    ) -> Result<Self> {
+        let uri = uri.parse::<AMQPUri>().map_err(Error::other)?;
+        // Changing the current directory later must not move the socket.
+        let path = std::path::absolute(path)?;
+        Self::connect_with_transport(
+            uri,
+            runtime,
+            async move |uri, runtime| {
+                let connect = connect_unix_stream(&path, &uri, config.as_ref(), &runtime);
+                with_connection_timeout(uri.query.connection_timeout(), &runtime, connect).await
+            },
+            options,
+        )
+        .await
+    }
+
     /// Open a new [`Channel`] on this connection.
     ///
     /// Channels are lightweight; open one per concurrent logical task. Returns
@@ -267,6 +364,19 @@ impl Connection {
         + Send
         + Sync
         + 'static,
+        options: ConnectionProperties,
+    ) -> Result<Self> {
+        Self::connect_with_transport(uri, runtime, connect, options).await
+    }
+
+    /// [`connector`](Self::connector) for any transport stream type.
+    pub(crate) async fn connect_with_transport<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<S>> + Send + Sync + 'static,
         options: ConnectionProperties,
     ) -> Result<Self> {
         let configuration = Configuration::new(&uri, options);
@@ -429,6 +539,77 @@ where
         runtime::race(connect, deadline).await
     } else {
         connect.await
+    }
+}
+
+/// A socket registered with the runtime's reactor.
+///
+/// The type `Reactor::register` returns captures the borrow of the reactor, so
+/// the connect closure, called again on every reconnection, cannot return it:
+/// box it instead.
+#[cfg(unix)]
+trait RegisteredSocket: AsyncRead + AsyncWrite + Send + Unpin {}
+
+#[cfg(unix)]
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> RegisteredSocket for T {}
+
+/// Connect to the UNIX socket at `path` on a thread of its own.
+///
+/// std has no non-blocking connect for UNIX sockets, and on Linux the connect
+/// blocks while the listener's backlog is full. Waiting for the thread instead
+/// keeps the IO loop free to give up on a connection timeout or a close: the
+/// wait is then abandoned and the thread finishes the connect on its own,
+/// dropping the socket. A thread rather than the runtime's blocking pool, as awaiting a
+/// blocking task the runtime canceled while shutting down panics.
+#[cfg(unix)]
+async fn connect_unix_socket(path: PathBuf) -> std::io::Result<UnixStream> {
+    let (sender, receiver) = flume::bounded(1);
+    std::thread::Builder::new()
+        .name("lapin-unix-connect".to_owned())
+        .spawn(move || {
+            let _ = sender.send(UnixStream::connect(path));
+        })?;
+    receiver
+        .recv_async()
+        .await
+        .map_err(|_| std::io::Error::other("UNIX socket connect thread failed"))?
+}
+
+/// Connect to the UNIX socket at `path`, then upgrade it to TLS for an `amqps`
+/// URI, using the URI's host as the server name.
+#[cfg(unix)]
+async fn connect_unix_stream<RK: RuntimeKit + Send + Sync>(
+    path: &Path,
+    uri: &AMQPUri,
+    config: TLSConfig<'_, '_, '_>,
+    runtime: &Runtime<RK>,
+) -> Result<AsyncTcpStream<Box<dyn RegisteredSocket>>> {
+    let io_error = |err| Error::io(err, runtime);
+    trace!(?path, "Connecting to UNIX socket.");
+    let socket = connect_unix_socket(path.to_owned())
+        .await
+        .map_err(io_error)?;
+    // Some reactors, tokio's among them, expect a non-blocking socket.
+    socket.set_nonblocking(true).map_err(io_error)?;
+    let socket: Box<dyn RegisteredSocket> = Box::new(runtime.register(socket).map_err(io_error)?);
+    let stream = AsyncTcpStream::Plain(socket);
+    match uri.scheme {
+        AMQPScheme::AMQP => Ok(stream),
+        AMQPScheme::AMQPS => {
+            let stream = stream
+                .into_tls(&uri.authority.host, config)
+                .await
+                .map_err(io_error)?;
+            // Without an async TLS backend, into_tls returns the plain stream.
+            if matches!(stream, AsyncTcpStream::Plain(_)) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "AMQPS requires a TLS backend",
+                )
+                .into());
+            }
+            Ok(stream)
+        }
     }
 }
 
