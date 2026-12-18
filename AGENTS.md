@@ -42,6 +42,7 @@ Lapin is an async AMQP 0.9.1 client. The core abstraction is a `Connection` (one
 
 **Connection & Channel (`connection.rs`, `channel.rs`)**
 - `Connection::connect()` / `Connection::connect_with_runtime()` are the entry points.
+- On unix, `Connection::connect_unix*()` run the same connection over a UNIX domain socket: the URI's host only names the TLS server, and reconnections dial the same path.
 - `connection.create_channel()` creates logical channels on the same socket.
 - `channel.rs` (~44 KB, hand-written) implements every AMQP operation (basic_publish, basic_consume, queue_declare, …). It delegates the heavy lifting to the generated layer.
 - `src/generated/channel.rs` (~73 KB, **do not edit by hand**) is produced by the codegen system and contains all option structs and low-level method implementations.

@@ -40,13 +40,7 @@ enum Status {
     Stop,
 }
 
-pub(crate) struct IoLoop<
-    RK: RuntimeKit + Clone + Send + 'static,
-    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<<RK as Reactor>::TcpStream>>
-        + Send
-        + Sync
-        + 'static,
-> {
+pub(crate) struct IoLoop<RK: RuntimeKit + Clone + Send + 'static, C> {
     connection_status: ConnectionStatus,
     configuration: NegotiatedConfig,
     channels: Channels,
@@ -70,10 +64,8 @@ pub(crate) struct IoLoop<
 
 impl<
     RK: RuntimeKit + Clone + Send + 'static,
-    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<<RK as Reactor>::TcpStream>>
-        + Send
-        + Sync
-        + 'static,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<S>> + Send + Sync + 'static,
 > IoLoop<RK, C>
 {
     #[allow(clippy::too_many_arguments)]

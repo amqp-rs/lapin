@@ -86,6 +86,27 @@ let props = ConnectionProperties::default().enable_auto_recover();
 After catching a recoverable error on a channel, call
 `channel.wait_for_recovery(error).await` to block until recovery is complete.
 
+## UNIX domain sockets
+
+On unix, `Connection::connect_unix` connects through a UNIX domain socket, such
+as one a local proxy listens on, instead of dialing the URI's host. The rest of
+the URI applies as usual, and with `amqps` TLS runs over the socket, checking
+the certificate against the URI's host:
+
+```rust,no_run
+use lapin::{Connection, ConnectionProperties, Result};
+
+async fn connect_through_a_socket() -> Result<()> {
+    let conn = Connection::connect_unix(
+        "/run/amqp-proxy.sock",
+        "amqps://rabbitmq.example.com/%2f",
+        ConnectionProperties::default(),
+    ).await?;
+    drop(conn);
+    Ok(())
+}
+```
+
 ## Feature flags
 
 ### Async runtime (pick exactly one)
