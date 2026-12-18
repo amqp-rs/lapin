@@ -2,12 +2,12 @@ use crate::{
     AsyncTcpStream, ConnectionState, ConnectionStatus, Error, ErrorKind, Result,
     buffer::{Buffer, FRAME_OVERHEAD},
     channels::Channels,
-    configuration::NegotiatedConfig,
+    configuration::{DEFAULT_FRAME_MAX, NegotiatedConfig},
     frames::{FrameSending, Frames},
     heartbeat::Heartbeat,
     internal_rpc::InternalRPCHandle,
     killswitch::KillSwitch,
-    protocol::{AMQPError, AMQPHardError},
+    protocol::{AMQPError, AMQPHardError, constants},
     runtime,
     socket_state::SocketState,
     thread::JoinHandle,
@@ -180,6 +180,19 @@ impl<
             self.configuration.pre_tune_frame_max() as usize
         } else {
             self.configuration.frame_max() as usize
+        }
+    }
+
+    fn inbound_frame_limit(&self, frame_type: u8) -> usize {
+        let frame_limit = self.frame_limit();
+        if frame_type == constants::FRAME_HEADER {
+            // A content header cannot be split. RabbitMQ accepts one whose
+            // payload alone reaches the publisher's frame_max, relays it as
+            // is and adds headers on redelivery and dead-lettering, so it
+            // can exceed the frame_max negotiated here. Only bound memory.
+            frame_limit.max(DEFAULT_FRAME_MAX as usize)
+        } else {
+            frame_limit
         }
     }
 
@@ -768,8 +781,8 @@ impl<
     }
 
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
-        if let Some(wire_len) = self.receive_buffer.frame_wire_len() {
-            if wire_len > self.frame_limit() as u64 {
+        if let Some((frame_type, wire_len)) = self.receive_buffer.frame_type_and_wire_len() {
+            if wire_len > self.inbound_frame_limit(frame_type) as u64 {
                 let error = AMQPError::new(
                     AMQPHardError::FRAMEERROR.into(),
                     format!("frame too large: {wire_len} bytes").into(),
@@ -798,7 +811,7 @@ impl<
             Ok((i, f)) => {
                 let consumed = self.receive_buffer.offset(i);
                 let frame_max = self.configuration.frame_max() as usize;
-                if frame_max > 0 && consumed > frame_max {
+                if frame_max > 0 && consumed > frame_max && !matches!(f, AMQPFrame::Header(..)) {
                     error!(bytes = consumed, "received large frame");
                     let error = AMQPError::new(
                         AMQPHardError::FRAMEERROR.into(),
