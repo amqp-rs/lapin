@@ -8,13 +8,13 @@ use crate::{
     id_sequence::IdSequence,
     internal_rpc::InternalRPCHandle,
     killswitch::KillSwitch,
-    protocol::{AMQPClass, AMQPError, AMQPHardError},
+    protocol::{AMQPClass, AMQPError, AMQPHardError, channel},
     socket_state::SocketStateHandle,
     types::{ChannelId, Identifier, PayloadSize},
 };
 use amq_protocol::frame::{AMQPFrame, ProtocolVersion};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -196,6 +196,10 @@ impl Channels {
 
     pub(crate) fn handle_frame(&self, f: AMQPFrame) -> Result<()> {
         trace!("will handle frame");
+        if self.sent_behind_close(&f) {
+            trace!("dropping a frame sent behind a broker channel close");
+            return Ok(());
+        }
         match f {
             AMQPFrame::ProtocolHeader(version) => {
                 error!(
@@ -210,6 +214,15 @@ impl Channels {
                 return Err(error);
             }
             AMQPFrame::Method(channel_id, method) => {
+                match method {
+                    AMQPClass::Channel(channel::AMQPMethod::Close(_)) if channel_id != 0 => {
+                        self.write().closed_by_broker.insert(channel_id);
+                    }
+                    AMQPClass::Channel(channel::AMQPMethod::OpenOk(_)) => {
+                        self.write().closed_by_broker.remove(&channel_id);
+                    }
+                    _ => {}
+                }
                 self.receive_method(channel_id, method)?;
             }
             AMQPFrame::Heartbeat => {
@@ -247,6 +260,31 @@ impl Channels {
             }
         }
         Ok(())
+    }
+
+    /// Whether `frame` was sent on a channel behind the Channel.Close of the
+    /// broker, and is dropped. Until it gets the Close-Ok, RabbitMQ sends the
+    /// deliveries it has under way there, and answers a Channel.Close that
+    /// crossed its own: they find the channel closing, removed, or its id
+    /// opening again. The answer to that opening is not dropped.
+    fn sent_behind_close(&self, frame: &AMQPFrame) -> bool {
+        use channel::AMQPMethod::{Close, OpenOk};
+
+        let (id, answer) = match frame {
+            AMQPFrame::Method(id, method) => (
+                *id,
+                matches!(method, AMQPClass::Channel(Close(_) | OpenOk(_))),
+            ),
+            AMQPFrame::Header(id, _) | AMQPFrame::Body(id, _) => (*id, false),
+            _ => return false,
+        };
+        let inner = self.read();
+        inner.closed_by_broker.contains(&id)
+            && !(answer
+                && inner
+                    .channels
+                    .get(&id)
+                    .is_some_and(|channel| channel.status().initializing()))
     }
 
     pub(crate) fn init_connection_recovery(&self, error: Error) -> Error {
@@ -337,6 +375,8 @@ struct Inner {
     configuration: NegotiatedConfig,
     recovery_config: RecoveryConfig,
     waker: SocketStateHandle,
+    // The ids of the channels the broker closed, until they are opened again.
+    closed_by_broker: HashSet<ChannelId>,
 }
 
 impl Inner {
@@ -351,6 +391,7 @@ impl Inner {
             configuration,
             recovery_config,
             waker,
+            closed_by_broker: HashSet::default(),
         }
     }
 

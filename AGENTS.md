@@ -45,6 +45,7 @@ Lapin is an async AMQP 0.9.1 client. The core abstraction is a `Connection` (one
 - `connection.create_channel()` creates logical channels on the same socket.
 - `channel.rs` (~44 KB, hand-written) implements every AMQP operation (basic_publish, basic_consume, queue_declare, …). It delegates the heavy lifting to the generated layer.
 - `src/generated/channel.rs` (~73 KB, **do not edit by hand**) is produced by the codegen system and contains all option structs and low-level method implementations.
+- What the broker sends on a channel behind its own `Channel.Close` is dropped until the `Channel.OpenOk` of the next channel with that id (`Channels::sent_behind_close`): RabbitMQ sends the deliveries it has under way there. A frame on any other channel that is not open fails the connection.
 
 **IO Loop (`io_loop.rs`)**
 - Spawned once per connection as a background thread via `runtime.rs`.
