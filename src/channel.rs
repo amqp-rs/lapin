@@ -236,7 +236,8 @@ impl Channel {
         if let Some(error) = error {
             self.basic_get_delivery.cancel(error.clone());
             self.error_publisher_confirms(error.clone());
-            self.error_consumers(error); // ignore the returned error here, only happens with default executor if we cannot spawn a thread
+            // A channel the broker closes is never recovered: its consumers end.
+            self.consumers.error(error, false);
         } else {
             self.consumers.start_cancel();
         }

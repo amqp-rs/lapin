@@ -29,6 +29,18 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 async fn deliveries_behind_a_broker_channel_close_leave_the_connection_open() {
+    deliveries_behind_a_broker_channel_close(ConnectionProperties::default()).await;
+}
+
+/// The channel is not recovered: its consumer ends too, and dropping it
+/// neither cancels the consumer of the next channel nor starts a recovery.
+#[tokio::test]
+async fn deliveries_behind_a_broker_channel_close_start_no_recovery() {
+    let properties = ConnectionProperties::default().enable_auto_recover();
+    deliveries_behind_a_broker_channel_close(properties).await;
+}
+
+async fn deliveries_behind_a_broker_channel_close(properties: ConnectionProperties) {
     let (uri, broker) = broker(|stream| {
         expect_open(stream);
         send_channel(stream, channel::AMQPMethod::OpenOk(channel::OpenOk {}));
@@ -65,7 +77,7 @@ async fn deliveries_behind_a_broker_channel_close_leave_the_connection_open() {
         send_delivery(stream, 5);
     });
     let test = async {
-        let connection = connect(&uri).await;
+        let connection = connect(&uri, properties).await;
         let channel = connection.create_channel().await.unwrap();
         let mut consumer = consume(&channel).await;
         // It fails once the channel is removed.
@@ -81,6 +93,7 @@ async fn deliveries_behind_a_broker_channel_close_leave_the_connection_open() {
             .await
             .unwrap_err();
         consumer.next().await.unwrap().unwrap_err();
+        assert!(consumer.next().await.is_none(), "the consumer goes on");
         connection
             .update_secret("secret".into(), "reason".into())
             .await
@@ -88,8 +101,9 @@ async fn deliveries_behind_a_broker_channel_close_leave_the_connection_open() {
 
         let channel = connection.create_channel().await.unwrap();
         assert_eq!(channel.id(), 1);
-        let mut consumer = consume(&channel).await;
-        let delivery = consumer.next().await.unwrap().unwrap();
+        let mut next = consume(&channel).await;
+        drop(consumer);
+        let delivery = next.next().await.unwrap().unwrap();
         assert_eq!(delivery.delivery_tag, 5);
         connection.close(200, "done".into()).await.unwrap();
     };
@@ -115,7 +129,7 @@ async fn broker_channel_close_crossing_a_close_leaves_the_connection_open() {
         send_channel(stream, channel::AMQPMethod::OpenOk(channel::OpenOk {}));
     });
     let test = async {
-        let connection = connect(&uri).await;
+        let connection = connect(&uri, ConnectionProperties::default()).await;
         let channel = connection.create_channel().await.unwrap();
         // It may report the error the broker closed the channel for.
         let _ = channel.close(200, "done".into()).await;
@@ -127,14 +141,10 @@ async fn broker_channel_close_crossing_a_close_leaves_the_connection_open() {
     broker.join().unwrap();
 }
 
-async fn connect(uri: &str) -> Connection {
-    Connection::connect_with_runtime(
-        uri,
-        ConnectionProperties::default(),
-        Runtime::tokio_current(),
-    )
-    .await
-    .unwrap()
+async fn connect(uri: &str, properties: ConnectionProperties) -> Connection {
+    Connection::connect_with_runtime(uri, properties, Runtime::tokio_current())
+        .await
+        .unwrap()
 }
 
 async fn consume(channel: &Channel) -> Consumer {
