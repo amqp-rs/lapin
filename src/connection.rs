@@ -803,6 +803,112 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_return_cannot_be_confirmed() {
+        use crate::options::BasicPublishOptions;
+        use std::task::Context;
+
+        for partial_body in [false, true] {
+            let (conn, channels, _, frames) = create_connection_with_frames();
+            conn.configuration.negotiated_config.negotiate(1, 131072, 0);
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            channel.status().set_confirm();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut publish = std::pin::pin!(channel.basic_publish(
+                "".into(),
+                "missing".into(),
+                BasicPublishOptions {
+                    mandatory: true,
+                    ..Default::default()
+                },
+                b"ab",
+                BasicProperties::default(),
+            ));
+            assert!(publish.as_mut().poll(&mut cx).is_pending());
+            while let Some(frame) = frames.pop() {
+                frame.into_serialized_frame(1).1.resolve();
+            }
+            let Poll::Ready(Ok(confirm)) = publish.as_mut().poll(&mut cx) else {
+                panic!("publish did not finish writing");
+            };
+            let mut confirm = std::pin::pin!(confirm);
+            let id = channel.id();
+            channels.handle_frame(return_method(id)).unwrap();
+            if partial_body {
+                channels.handle_frame(return_header(id, 2)).unwrap();
+                channels
+                    .handle_frame(AMQPFrame::Body(id, vec![b'a']))
+                    .unwrap();
+            }
+            let ack = basic::Ack {
+                delivery_tag: 1,
+                multiple: false,
+            };
+            let result = channels.handle_frame(AMQPFrame::Method(
+                id,
+                AMQPClass::Basic(basic::AMQPMethod::Ack(ack)),
+            ));
+            if let Poll::Ready(outcome) = confirm.as_mut().poll(&mut cx) {
+                panic!("interleaved ack resolved the confirm: {outcome:?}");
+            }
+            assert!(
+                matches!(result.unwrap_err().kind(), ErrorKind::ProtocolError(e) if e.get_id() == 505)
+            );
+        }
+    }
+
+    fn return_method(id: ChannelId) -> AMQPFrame {
+        AMQPFrame::Method(
+            id,
+            AMQPClass::Basic(basic::AMQPMethod::Return(basic::Return {
+                reply_code: 312,
+                reply_text: "NO_ROUTE".into(),
+                exchange: "".into(),
+                routing_key: "missing".into(),
+            })),
+        )
+    }
+
+    fn return_header(id: ChannelId, body_size: crate::types::PayloadSize) -> AMQPFrame {
+        AMQPFrame::Header(
+            id,
+            AMQPContentHeader {
+                class_id: 60,
+                body_size,
+                properties: BasicProperties::default(),
+            },
+        )
+    }
+
+    #[test]
+    fn incomplete_return_only_blocks_methods_on_its_own_channel() {
+        let (conn, channels, _) = create_connection();
+        conn.configuration.negotiated_config.set_channel_max(2);
+        let open = || {
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            channel
+        };
+        let first = open();
+        let second = open();
+        channels.handle_frame(return_method(first.id())).unwrap();
+        channels.handle_frame(return_method(second.id())).unwrap();
+        channels
+            .handle_frame(return_header(second.id(), 0))
+            .unwrap();
+        channels.handle_frame(return_method(second.id())).unwrap();
+        channels.handle_frame(return_header(first.id(), 1)).unwrap();
+        channels
+            .handle_frame(AMQPFrame::Body(first.id(), vec![1]))
+            .unwrap();
+        channels.handle_frame(return_method(first.id())).unwrap();
+        let error = channels
+            .handle_frame(return_method(second.id()))
+            .unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::ProtocolError(e) if e.get_id() == 505));
+    }
+
+    #[test]
     fn basic_consume_small_payload() {
         let _ = tracing_subscriber::fmt::try_init();
 

@@ -144,6 +144,10 @@ impl ChannelStatus {
         self.write().receiver_state.receiver_state()
     }
 
+    pub(crate) fn has_pending_content(&self) -> bool {
+        self.read().receiver_state.has_pending_content()
+    }
+
     pub(crate) fn set_will_receive(
         &self,
         class_id: Identifier,
