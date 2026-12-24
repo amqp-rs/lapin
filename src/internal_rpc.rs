@@ -531,8 +531,14 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                     };
                     self.register_internal_future(async move {
                         match channel.close(reply_code, reply_text).await {
+                            // A protocol error is why the broker closed the
+                            // channel meanwhile, which ends it as well.
                             Err(err)
-                                if matches!(err.kind(), ErrorKind::InvalidChannelState(..)) =>
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::InvalidChannelState(..)
+                                        | ErrorKind::ProtocolError(_)
+                                ) =>
                             {
                                 Ok(())
                             }

@@ -14,7 +14,7 @@ use amq_protocol::{
 use async_rs::Runtime;
 use futures_lite::StreamExt;
 use lapin::{
-    BasicProperties, Channel, Connection, ConnectionProperties, Consumer,
+    BasicProperties, Channel, Connection, ConnectionProperties, Consumer, ErrorKind,
     options::{BasicConsumeOptions, QueueDeclareOptions},
     types::FieldTable,
 };
@@ -111,10 +111,19 @@ async fn deliveries_behind_a_broker_channel_close(properties: ConnectionProperti
     broker.join().unwrap();
 }
 
-/// A broker that closed the channel answers a Channel.Close that crosses its
-/// own, and frees the id once it gets the Close-Ok.
 #[tokio::test]
 async fn broker_channel_close_crossing_a_close_leaves_the_connection_open() {
+    broker_channel_close_crossing_a_close(false).await;
+}
+
+#[tokio::test]
+async fn broker_channel_close_crossing_a_drop_leaves_the_connection_open() {
+    broker_channel_close_crossing_a_close(true).await;
+}
+
+/// A broker that closed the channel answers a Channel.Close that crosses its
+/// own, and frees the id once it gets the Close-Ok.
+async fn broker_channel_close_crossing_a_close(dropped: bool) {
     let (uri, broker) = broker(|stream| {
         expect_open(stream);
         send_channel(stream, channel::AMQPMethod::OpenOk(channel::OpenOk {}));
@@ -131,9 +140,20 @@ async fn broker_channel_close_crossing_a_close_leaves_the_connection_open() {
     let test = async {
         let connection = connect(&uri, ConnectionProperties::default()).await;
         let channel = connection.create_channel().await.unwrap();
-        // It may report the error the broker closed the channel for.
-        let _ = channel.close(200, "done".into()).await;
-        let channel = connection.create_channel().await.unwrap();
+        if dropped {
+            drop(channel);
+        } else {
+            // It may report the error the broker closed the channel for.
+            let _ = channel.close(200, "done".into()).await;
+        }
+        let channel = loop {
+            match connection.create_channel().await {
+                Err(error) if matches!(error.kind(), ErrorKind::ChannelsLimitReached) => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert_eq!(channel.id(), 1);
         connection.close(200, "done".into()).await.unwrap();
     };
