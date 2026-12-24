@@ -222,6 +222,7 @@ pub(crate) enum Reply {
         PromiseResolver<Consumer>,
         Option<Arc<ChannelCloser>>,
         ShortString,
+        ShortString,
         BasicConsumeOptions,
         FieldTable,
         Option<Consumer>,
@@ -496,14 +497,12 @@ impl Channel {
         let reply = Reply::BasicConsumeOk(
             resolver.clone(),
             self.channel_closer.clone(),
+            consumer_tag.clone(),
             queue.clone(),
             options,
             creation_arguments,
             original,
         );
-        let nowait_reply = nowait.then(|| protocol::basic::ConsumeOk {
-            consumer_tag: consumer_tag.clone(),
-        });
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Consume(
             protocol::basic::Consume {
                 queue,
@@ -516,15 +515,15 @@ impl Channel {
             },
         ));
 
+        if nowait {
+            return self.consume_nowait(method, reply, promise);
+        }
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        if let Some(nowait_reply) = nowait_reply {
-            self.receive_basic_consume_ok(nowait_reply)?;
-        }
         promise.await
     }
     fn receive_basic_consume_ok(&self, method: protocol::basic::ConsumeOk) -> Result<()> {
@@ -538,6 +537,7 @@ impl Channel {
             Some(Reply::BasicConsumeOk(
                 resolver,
                 channel_closer,
+                requested_tag,
                 queue,
                 options,
                 creation_arguments,
@@ -547,6 +547,7 @@ impl Channel {
                     method,
                     resolver,
                     channel_closer,
+                    requested_tag,
                     queue,
                     options,
                     creation_arguments,
