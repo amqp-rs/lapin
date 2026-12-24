@@ -578,7 +578,14 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                         });
                     }
                 }
-                CreateChannel(closer, resolver) => match channels.create(closer) {
+                // The connection may be lost since the call was made: a channel
+                // created then would queue an Open that nothing writes, and the
+                // IO loop would wait for it instead of dialing again.
+                CreateChannel(closer, resolver) => match channels
+                    .status()
+                    .ensure_connected()
+                    .and_then(|()| channels.create(closer))
+                {
                     Ok(channel) => self.register_internal_future_with_resolver(
                         async move { channel.clone().channel_open(channel).await },
                         resolver,
@@ -808,6 +815,31 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         assert!(dispatcher.as_mut().poll(&mut cx).is_pending());
         assert!(channels.status().closed());
+    }
+
+    #[test]
+    fn channel_creation_queued_behind_recovery_is_refused() {
+        use std::task::{Context, Waker};
+
+        let (rpc, channels) = create_rpc();
+        let handle = rpc.handle();
+        let closer = Arc::new(ConnectionCloser::new(
+            channels.status().clone(),
+            handle.clone(),
+        ));
+        handle.init_connection_recovery(ErrorKind::MissingHeartbeatError.into());
+        let mut creation = std::pin::pin!(handle.create_channel(closer));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(creation.as_mut().poll(&mut cx).is_pending());
+        let mut dispatcher = std::pin::pin!(rpc.run(channels.clone()));
+        assert!(dispatcher.as_mut().poll(&mut cx).is_pending());
+        let std::task::Poll::Ready(Err(error)) = creation.as_mut().poll(&mut cx) else {
+            panic!("the channel creation is still pending");
+        };
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::InvalidConnectionState(ConnectionState::Reconnecting)
+        ));
     }
 
     #[test]
