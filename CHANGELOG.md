@@ -1,3 +1,20 @@
+### 4.13.1 (2026-12-24)
+
+#### Bug Fixes
+
+* When RabbitMQ closes a channel that still receives deliveries, or that is closed or dropped at the same time, only that channel ends, instead of the whole connection failing
+* With automatic recovery, a consumer ends when the broker closes its channel, and dropping it no longer makes the whole connection reconnect
+* Accept the content headers larger than `frame_max` that RabbitMQ relays, up to 16 MiB, instead of failing the connection each time such a message is delivered (#510, caseyandgina)
+* With automatic recovery, a connection lost while frames are being written reconnects, instead of staying `Reconnecting` for good (#511, caseyandgina)
+* `Connection::create_channel` called as the connection is lost fails, instead of keeping the connection from reconnecting
+* A returned message is no longer attached to the confirmation of a publish that is neither mandatory nor immediate (#512, lumpenop)
+* The id of a channel that the broker closed can be used again, instead of `Connection::create_channel` failing with the error of that close (#515, RamiNoodle733)
+
+#### Misc
+
+* Avoid an allocation for each ack, nack and reject (#484, powersemmi)
+* The minimum supported Rust version is 1.91, which amq-protocol 10.8 and later require
+
 ### 4.13.0 (2026-11-09)
 
 #### Bug Fixes

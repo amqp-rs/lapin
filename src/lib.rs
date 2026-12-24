@@ -143,7 +143,6 @@
 //! |------|-------|
 //! | `hickory-dns` | Use hickory-dns for name resolution |
 //! | `codegen` | Force code regeneration at build time |
-//! | `verbose-errors` | More detailed AMQP parser error messages |
 
 pub use amq_protocol::{
     protocol::{self, BasicProperties},

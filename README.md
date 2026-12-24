@@ -127,7 +127,6 @@ After catching a recoverable error on a channel, call
 |------|-------|
 | `hickory-dns` | Hickory DNS resolver (avoids spurious network hangs) |
 | `codegen` | Force protocol code regeneration at build time |
-| `verbose-errors` | More detailed AMQP parser error messages |
 
 ## Custom runtimes
 

@@ -1,6 +1,6 @@
 [package]
 name = "lapin"
-version = "4.13.0"
+version = "4.13.1"
 edition = "2024"
 authors = ["Geoffroy Couprie <geo.couprie@gmail.com>", "Marc-Antoine Perennou <Marc-Antoine@Perennou.com>"]
 description = "AMQP client library"
@@ -11,7 +11,7 @@ keywords = ["amqp", "rabbitmq", "messaging", "async", "client"]
 categories = ["asynchronous", "network-programming"]
 license = "MIT"
 build = "build.rs"
-rust-version = "1.89.0"
+rust-version = "1.91.0"
 
 [features]
 default                   = ["rustls", "default-runtime"]
