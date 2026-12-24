@@ -26,7 +26,7 @@ use crate::{
     types::*,
 };
 use amq_protocol::{
-    frame::{AMQPContentHeader, AMQPFrame, GenError, gen_frame},
+    frame::{AMQPContentHeader, AMQPFrame, GenError, ProtocolVersion, gen_frame},
     types::{
         generation::{gen_field_table, gen_long_string, gen_short_string},
         is_sendable_short_string,
@@ -873,6 +873,21 @@ impl Channel {
 
         match step {
             ConnectionStep::ProtocolHeader(resolver, mut connection) => {
+                let reject = |kind: ErrorKind| {
+                    let error = Error::from(kind);
+                    resolver.reject(error.clone());
+                    error
+                };
+                let supported = ProtocolVersion::amqp_0_9_1();
+                if method.version_major != supported.major
+                    || method.version_minor != supported.minor
+                {
+                    return Err(reject(ErrorKind::UnsupportedStartVersion(
+                        method.version_major,
+                        method.version_minor,
+                    )));
+                }
+
                 let configuration = connection.configuration_mut();
                 let auth_provider = configuration.auth_provider.clone();
                 let mechanism = auth_provider.mechanism();
@@ -884,7 +899,7 @@ impl Channel {
                     .split_whitespace()
                     .any(|m| m == mechanism.as_str())
                 {
-                    error!(%mechanism, "unsupported mechanism");
+                    return Err(reject(ErrorKind::UnsupportedMechanism(mechanism)));
                 }
                 if !method
                     .locales
@@ -929,8 +944,7 @@ impl Channel {
 
                 let auth_starter = auth_provider
                     .auth_starter()
-                    .map_err(|message| Error::from(ErrorKind::AuthProviderError(message)))
-                    .inspect_err(|error| resolver.reject(error.clone()))?;
+                    .map_err(|message| reject(ErrorKind::AuthProviderError(message)))?;
                 let channel = self.clone();
                 let client_properties = configuration.amqp_client_properties.clone();
                 let failure_resolver = resolver.clone();
