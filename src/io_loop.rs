@@ -275,9 +275,6 @@ impl<
                     let mut stream = match connect_result {
                         Ok(stream) => stream,
                         Err(err) => {
-                            trace!("Poison connection attempt");
-                            self.connection_status.poison(err.clone());
-                            self.frames.clear_connection_steps(&err);
                             // A dial canceled by a close ends like a close
                             // during the throttle.
                             let result = if matches!(
@@ -286,8 +283,17 @@ impl<
                             ) {
                                 Ok(())
                             } else {
-                                Err(err)
+                                // Before clearing the connection steps: a
+                                // failed handshake starts a close. A first
+                                // connect returns the error instead.
+                                if !self.first_connection {
+                                    self.channels.set_connection_error(err.clone());
+                                }
+                                Err(err.clone())
                             };
+                            trace!("Poison connection attempt");
+                            self.connection_status.poison(err.clone());
+                            self.frames.clear_connection_steps(&err);
                             self.internal_rpc.stop();
                             return result;
                         }

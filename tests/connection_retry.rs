@@ -3,13 +3,16 @@
 use amq_protocol::{
     frame::{AMQPFrame, gen_frame, parse_frame},
     protocol::{AMQPClass, basic, channel, connection},
+    tcp::{AMQPUriTcpExt, OwnedTLSConfig},
 };
 use async_rs::Runtime;
+use futures_lite::StreamExt;
 use lapin::{
-    BasicProperties, Connection, ConnectionProperties, ErrorKind, PublisherConfirm,
+    BasicProperties, Connection, ConnectionProperties, ErrorKind, Event, PublisherConfirm,
     auth::AuthProvider,
     options::BasicPublishOptions,
     types::{LongString, ShortString},
+    uri::AMQPUri,
 };
 use std::{
     future::Future,
@@ -858,6 +861,79 @@ async fn dropping_connection_while_reconnecting_stops_retry() {
         status.closed(),
         "shutdown was overwritten by recovery failure"
     );
+}
+
+#[tokio::test]
+async fn exhausted_dial_retries_fail_a_reconnecting_connection() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (disconnect, proceed) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        open_channel(&mut stream);
+        proceed.recv_timeout(TIMEOUT).unwrap();
+    });
+
+    // Only the first dial succeeds, as if the broker then stopped listening.
+    let dials = Arc::new(AtomicUsize::new(0));
+    let dial = {
+        let dials = dials.clone();
+        async move |uri: AMQPUri, runtime: Runtime<_>| {
+            if dials.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into());
+            }
+            let config = OwnedTLSConfig::default();
+            let stream = uri
+                .connect_with_config_async(config.as_ref(), &runtime)
+                .await?;
+            Ok(stream)
+        }
+    };
+    let connection = tokio::time::timeout(
+        TIMEOUT,
+        Connection::connector(
+            uri.parse().unwrap(),
+            Runtime::tokio_current(),
+            dial,
+            properties(2).enable_auto_recover(),
+        ),
+    )
+    .await
+    .expect("connection stayed pending")
+    .unwrap();
+    let channel = tokio::time::timeout(TIMEOUT, connection.create_channel())
+        .await
+        .expect("channel creation stayed pending")
+        .unwrap();
+    let mut events = connection.events_listener();
+    disconnect.send(()).unwrap();
+
+    let error = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match events.next().await.expect("the events ended") {
+                Event::Error(error) => break error,
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no error event: {:?}", connection.status()));
+    assert!(
+        matches!(error.kind(), ErrorKind::IOError(error)
+            if error.kind() == std::io::ErrorKind::ConnectionRefused),
+        "unexpected error: {error}"
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 4);
+    assert!(connection.status().errored());
+    tokio::time::timeout(TIMEOUT, async {
+        while channel.status().reconnecting() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the channel stayed reconnecting");
+    server.join().unwrap();
 }
 
 #[tokio::test]
