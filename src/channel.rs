@@ -1075,6 +1075,9 @@ impl Channel {
                 info!(channel=%self.id, ?method, "Connection closed");
                 ErrorKind::InvalidConnectionState(ConnectionState::Closed).into()
             });
+        // Recovery and shutdown both refuse the frames sent from here on, the
+        // Close-Ok included: the IO loop writes it as it leaves the transport.
+        self.frames.owe_close_ok();
         if self.recovery_config.can_recover(&error) {
             self.internal_rpc.init_connection_recovery(error.clone());
         } else {

@@ -7,7 +7,7 @@ use crate::{
     heartbeat::Heartbeat,
     internal_rpc::InternalRPCHandle,
     killswitch::KillSwitch,
-    protocol::{AMQPError, AMQPHardError, constants},
+    protocol::{AMQPClass, AMQPError, AMQPHardError, connection, constants},
     runtime,
     socket_state::SocketState,
     thread::JoinHandle,
@@ -25,13 +25,16 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
     thread::Builder as ThreadBuilder,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::{Level, debug, error, trace};
 
 const INITIAL_BUFFER_SIZE: usize = 64 * 1024;
 /// How often connecting and throttling check whether the connection is shutting down.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long the IO loop waits for a broker that closed the connection to read
+/// what comes before the answer, and the answer.
+const CLOSE_OK_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq)]
 enum Status {
@@ -305,6 +308,13 @@ impl<
                         }
                     }
 
+                    if self.frames.take_close_ok_owed()
+                        && let Err(err) = self.write_close_ok(Pin::new(&mut stream), &mut writable_context)
+                    {
+                        // The connection is over either way.
+                        debug!(?err, "could not answer the close of the broker");
+                    }
+
                     let connecting = self.connecting();
                     let reconnect = self.reconnecting();
 
@@ -358,7 +368,7 @@ impl<
                         }
                     };
                     debug!("Throttling {:?} before reconnection to avoid flooding", throttle);
-                    let started = std::time::Instant::now();
+                    let started = Instant::now();
                     while let Some(remaining) = throttle.checked_sub(started.elapsed()) {
                         if self.connection_status.closing()
                             || self.connection_status.closed()
@@ -565,6 +575,53 @@ impl<
             self.handle_io_result(connection_killswitch, res)?;
         }
         Ok(())
+    }
+
+    /// Write the Connection.Close-Ok, the last frame of a transport, behind
+    /// what is already buffered: that may start in the middle of a frame.
+    fn write_close_ok<T: AsyncWrite + ?Sized>(
+        &mut self,
+        mut stream: Pin<&mut T>,
+        writable_context: &mut Context<'_>,
+    ) -> io::Result<()> {
+        let close_ok = AMQPFrame::Method(
+            0,
+            AMQPClass::Connection(connection::AMQPMethod::CloseOk(connection::CloseOk {})),
+        );
+        let (close_ok, _) = gen_frame(&close_ok)(Vec::new().into())
+            .map_err(io::Error::other)?
+            .into_inner();
+        let mut close_ok = close_ok.as_slice();
+        let deadline = Instant::now() + CLOSE_OK_TIMEOUT;
+        loop {
+            let buffered = self.send_buffer.available_data() > 0;
+            let res = if buffered {
+                self.send_buffer
+                    .poll_write_to(writable_context, stream.as_mut())
+            } else if !close_ok.is_empty() {
+                stream.as_mut().poll_write(writable_context, close_ok)
+            } else {
+                match stream.as_mut().poll_flush(writable_context) {
+                    Poll::Ready(res) => return res,
+                    Poll::Pending => Poll::Pending,
+                }
+            };
+            match res {
+                Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+                Poll::Ready(Ok(sz)) if buffered => {
+                    self.send_buffer.consume(sz);
+                }
+                Poll::Ready(Ok(sz)) => close_ok = &close_ok[sz..],
+                Poll::Ready(Err(err)) => return Err(err),
+                Poll::Pending => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    self.socket_state.wait_timeout(remaining);
+                }
+            }
+        }
     }
 
     fn read<T: AsyncRead + ?Sized>(
@@ -778,12 +835,7 @@ impl<
             if let Some(frame) = self.parse(connection_killswitch)? {
                 let open_ok = matches!(
                     &frame,
-                    AMQPFrame::Method(
-                        0,
-                        amq_protocol::protocol::AMQPClass::Connection(
-                            amq_protocol::protocol::connection::AMQPMethod::OpenOk(_)
-                        )
-                    )
+                    AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::OpenOk(_)))
                 );
                 self.channels
                     .handle_frame(frame)

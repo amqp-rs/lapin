@@ -5,10 +5,11 @@ use amq_protocol::{
     protocol::{AMQPClass, basic, channel, connection},
 };
 use async_rs::Runtime;
+use futures_lite::StreamExt;
 use lapin::{
-    BasicProperties, Connection, ConnectionProperties, ErrorKind, PublisherConfirm,
+    BasicProperties, Connection, ConnectionProperties, ErrorKind, Event, PublisherConfirm,
     auth::AuthProvider,
-    options::BasicPublishOptions,
+    options::{BasicPublishOptions, BasicQosOptions},
     types::{LongString, ShortString},
 };
 use std::{
@@ -914,6 +915,206 @@ async fn missing_heartbeat_with_buffered_frames_recovers() {
         "unexpected publish error: {error}"
     );
     recover_and_close(connection, channel, error, server).await;
+}
+
+#[tokio::test]
+async fn close_from_the_broker_is_answered() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (close, wait_close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        wait_close.recv_timeout(TIMEOUT).unwrap();
+        send_close(&mut stream, CONNECTION_FORCED);
+        expect_close_ok(&mut stream);
+    });
+
+    let connection = tokio::time::timeout(
+        TIMEOUT,
+        Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current()),
+    )
+    .await
+    .expect("connection stayed pending")
+    .unwrap();
+    let mut events = connection.events_listener();
+    close.send(()).unwrap();
+
+    let error = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if let Event::Error(error) = events.next().await.expect("the events ended") {
+                break error;
+            }
+        }
+    })
+    .await
+    .expect("no error event");
+    assert_closed_by_broker(&error, CONNECTION_FORCED);
+    assert!(connection.status().errored());
+    join(server).await;
+}
+
+#[tokio::test]
+async fn close_from_the_broker_is_answered_before_recovering() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        open_channel(&mut stream);
+        assert!(matches!(
+            read_frame(&mut stream, 4096),
+            AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Qos(_)))
+        ));
+        send_close(&mut stream, CONNECTION_FORCED);
+        expect_close_ok(&mut stream);
+        serve_recovered_connection(&listener);
+    });
+
+    let (connection, channel) = connect_with_channel(&uri).await;
+    // The broker closes the connection instead of answering.
+    let error = tokio::time::timeout(TIMEOUT, channel.basic_qos(1, BasicQosOptions::default()))
+        .await
+        .expect("the pending call did not settle")
+        .unwrap_err();
+    assert_closed_by_broker(&error, CONNECTION_FORCED);
+    recover_and_close(connection, channel, error, server).await;
+}
+
+#[tokio::test]
+async fn close_from_the_broker_during_the_handshake_is_answered() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        read_header(&mut stream);
+        send_start(&mut stream);
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::StartOk(_)
+        ));
+        send_close(&mut stream, NOT_ALLOWED);
+        expect_close_ok(&mut stream);
+    });
+
+    let error = tokio::time::timeout(
+        TIMEOUT,
+        Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current()),
+    )
+    .await
+    .expect("connection stayed pending")
+    .unwrap_err();
+    assert_closed_by_broker(&error, NOT_ALLOWED);
+    join(server).await;
+}
+
+#[tokio::test]
+async fn close_from_the_broker_is_answered_behind_buffered_frames() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (close, wait_close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        open_channel(&mut stream);
+        // Stop reading so that the publishes back up in the client, then
+        // read again behind the close.
+        wait_close.recv_timeout(TIMEOUT).unwrap();
+        send_close(&mut stream, CONNECTION_FORCED);
+        thread::sleep(Duration::from_millis(100));
+        expect_close_ok(&mut stream);
+        serve_recovered_connection(&listener);
+    });
+
+    let (connection, channel) = connect_with_channel(&uri).await;
+    let publisher = publish_until_stalled(&channel).await;
+    close.send(()).unwrap();
+
+    let error = tokio::time::timeout(TIMEOUT, publisher)
+        .await
+        .expect("the stalled publish did not settle")
+        .unwrap();
+    assert_closed_by_broker(&error, CONNECTION_FORCED);
+    recover_and_close(connection, channel, error, server).await;
+}
+
+#[tokio::test]
+async fn close_from_a_broker_that_does_not_read_recovers() {
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (close, wait_close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        handshake(&mut stream, 0);
+        open_channel(&mut stream);
+        wait_close.recv_timeout(TIMEOUT).unwrap();
+        send_close(&mut stream, CONNECTION_FORCED);
+        // Never read again, and keep the socket open.
+        serve_recovered_connection(&listener);
+        drop(stream);
+    });
+
+    let (connection, channel) = connect_with_channel(&uri).await;
+    let publisher = publish_until_stalled(&channel).await;
+    close.send(()).unwrap();
+
+    let error = tokio::time::timeout(TIMEOUT, publisher)
+        .await
+        .expect("the stalled publish did not settle")
+        .unwrap();
+    assert_closed_by_broker(&error, CONNECTION_FORCED);
+    recover_and_close(connection, channel, error, server).await;
+}
+
+const CONNECTION_FORCED: u16 = 320;
+const NOT_ALLOWED: u16 = 530;
+
+fn send_close(stream: &mut TcpStream, reply_code: u16) {
+    send_method(
+        stream,
+        connection::AMQPMethod::Close(connection::Close {
+            reply_code,
+            reply_text: "closed by the test".into(),
+            class_id: 0,
+            method_id: 0,
+        }),
+    );
+}
+
+/// Reads whole frames until the Connection.CloseOk, which must be the last
+/// thing the client sends.
+fn expect_close_ok(stream: &mut TcpStream) {
+    loop {
+        let mut first = [0];
+        let read = stream.peek(&mut first).expect("no Connection.CloseOk");
+        assert_ne!(read, 0, "the socket ended without a Connection.CloseOk");
+        if let AMQPFrame::Method(0, AMQPClass::Connection(method)) = read_frame(stream, 128 * 1024)
+        {
+            assert!(
+                matches!(method, connection::AMQPMethod::CloseOk(_)),
+                "unexpected method: {method:?}"
+            );
+            break;
+        }
+    }
+    assert_eq!(
+        stream.read(&mut [0]).unwrap(),
+        0,
+        "data behind the Connection.CloseOk"
+    );
+}
+
+fn assert_closed_by_broker(error: &lapin::Error, reply_code: u16) {
+    assert!(
+        matches!(error.kind(), ErrorKind::ProtocolError(error) if error.get_id() == reply_code),
+        "unexpected error: {error}"
+    );
+}
+
+async fn join(server: thread::JoinHandle<()>) {
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap();
 }
 
 fn listener() -> TcpListener {
