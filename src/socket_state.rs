@@ -3,6 +3,7 @@ use flume::{Receiver, Sender};
 use std::{
     sync::Arc,
     task::{Poll, Wake, Waker},
+    time::Duration,
 };
 use tracing::{error, trace};
 
@@ -55,6 +56,13 @@ impl SocketState {
         match self.events.recv() {
             Ok(event) => self.handle_event(event),
             Err(err) => error!(?err, "waiting for socket event failed"),
+        }
+    }
+
+    /// Like `wait`, for at most `timeout`.
+    pub(crate) fn wait_timeout(&mut self, timeout: Duration) {
+        if let Ok(event) = self.events.recv_timeout(timeout) {
+            self.handle_event(event);
         }
     }
 

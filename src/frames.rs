@@ -195,7 +195,20 @@ impl Frames {
     }
 
     pub(crate) fn drop_poison(&self) {
-        self.lock_inner().poison.take();
+        let mut inner = self.lock_inner();
+        inner.poison.take();
+        // The transport it was owed on is gone.
+        inner.close_ok_owed = false;
+    }
+
+    /// Record that the broker closed the connection and waits for a
+    /// Connection.Close-Ok.
+    pub(crate) fn owe_close_ok(&self) {
+        self.lock_inner().close_ok_owed = true;
+    }
+
+    pub(crate) fn take_close_ok_owed(&self) -> bool {
+        std::mem::take(&mut self.lock_inner().close_ok_owed)
     }
 
     pub(crate) fn drop_channel_poison(&self, channel_id: ChannelId) {
@@ -309,6 +322,9 @@ struct Inner {
     expected_replies: HashMap<ChannelId, VecDeque<ExpectedReply>>,
     poison: Option<Error>,
     channels_poison: HashMap<ChannelId, Error>,
+    /// Not a queued frame: it must neither be dropped with the queues nor keep
+    /// the IO loop waiting for a write.
+    close_ok_owed: bool,
 }
 
 impl fmt::Debug for Frames {
